@@ -1,6 +1,6 @@
 [project]
 name = "surplus-intelligence-seller"
-version = "0.1.0"
+version = "0.1.1"
 description = "Hermes plugin that sells Venice DIEM-funded inference capacity on Surplus Intelligence."
 readme = "README.md"
 license = "MIT"
