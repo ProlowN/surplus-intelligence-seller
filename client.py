@@ -21,7 +21,7 @@ from . import strategy
 
 API_ORIGIN = "https://api.surplusintelligence.ai"
 VENICE_BASE_URL = "https://api.venice.ai/api/v1"
-USER_AGENT = "surplus-intelligence-seller/0.1.0 (hermes-plugin)"
+USER_AGENT = "surplus-intelligence-seller/0.1.1 (hermes-plugin)"
 PLUGIN_LABEL = "hermes-surplus-seller"
 
 EARNINGS_RANGES = ("today", "7d", "30d", "90d", "mtd", "lifetime")
@@ -29,6 +29,9 @@ OFFER_STATUSES = ("active", "paused", "inactive")
 # Surplus persists a pause as inactive. Filtering on the literal "paused"
 # value does not match those rows.
 STORED_STATUS = {"paused": "inactive"}
+# Surplus auto-retires an offer after 100 consecutive failures and 7 days unhealthy.
+# PATCH status=active will not bring it back; POST .../check-again will, if the stored key still works.
+CHRONIC_FAILURE_REASON = "system:chronic_failure"
 
 _SECRET_NAMES = (
     "SURPLUS_SELLER_API_KEY",
@@ -150,6 +153,16 @@ def _strip_sensitive(value: Any) -> Any:
     if isinstance(value, list):
         return [_strip_sensitive(item) for item in value]
     return value
+
+
+def _offer_path(offer_id: str) -> str:
+    return f"/v1/seller/offers/{urllib.parse.quote(_offer_id(offer_id), safe='')}"
+
+
+def _delisted_reason(offer: dict[str, Any] | None) -> str:
+    if not isinstance(offer, dict):
+        return ""
+    return str(offer.get("delisted_reason") or "").strip()
 
 
 def parse_pricing(*, cost_multiplier: Any = None, discount_pct: Any = None) -> dict[str, Any]:
@@ -609,10 +622,26 @@ class SurplusClient:
             normalized = status.strip().lower()
             if normalized not in {"active", "paused"}:
                 raise SurplusError("status must be active or paused.")
+            if normalized == "active":
+                data, method = self._relist_offer(offer_id, extra_body=body or None)
+                result = {
+                    "ok": True,
+                    "offer": _public_offer(data) if isinstance(data, dict) else {"id": offer_id},
+                    "goal": strategy.GOAL,
+                    "method": method,
+                }
+                if method == "check-again" and isinstance(data, dict):
+                    result["relisted"] = data.get("relisted")
+                    result["health_reset"] = data.get("health_reset")
+                    result["note"] = (
+                        "Offer had delisted_reason=system:chronic_failure. "
+                        "Relisted with POST /v1/seller/offers/{id}/check-again, not PATCH status=active."
+                    )
+                return result
             body["status"] = normalized
         data = self.request(
             "PATCH",
-            f"/v1/seller/offers/{urllib.parse.quote(_offer_id(offer_id), safe='')}",
+            _offer_path(offer_id),
             json_body=body,
         )
         return {
@@ -649,25 +678,71 @@ class SurplusClient:
             }
         raise SurplusError("action must be pause or cancel. Use surplus_resume_offer to relist.")
 
+    def _relist_offer(
+        self, offer_id: str, *, extra_body: dict[str, Any] | None = None
+    ) -> tuple[dict[str, Any], str]:
+        """Bring an offer back to the market.
+
+        User-paused and soft-deleted offers are PATCHed to status=active.
+        Offers Surplus retired for chronic failure must be re-probed with
+        POST /v1/seller/offers/{id}/check-again; a status PATCH will not relist them.
+        """
+        target = _offer_id(offer_id)
+        path = _offer_path(target)
+        current = self.request("GET", path)
+        current = current if isinstance(current, dict) else {}
+        reason = _delisted_reason(current)
+        if reason == "credential_invalid":
+            raise SurplusError(
+                "This offer was delisted because the provider rejected the key as invalid. "
+                "It comes back only by rotating the credential, which this plugin does not do.",
+                code="credential_rotation_required",
+                detail={"delisted_reason": reason},
+            )
+        extra = dict(extra_body or {})
+        if reason == CHRONIC_FAILURE_REASON:
+            if extra:
+                self.request("PATCH", path, json_body=extra)
+            data = self.request("POST", f"{path}/check-again")
+            return (data if isinstance(data, dict) else {"offer_id": target}, "check-again")
+        body = dict(extra)
+        body["status"] = "active"
+        data = self.request("PATCH", path, json_body=body)
+        return (data if isinstance(data, dict) else {"id": target}, "patch")
+
     def resume_offer(self, *, offer_id: str) -> dict[str, Any]:
         target = _offer_id(offer_id)
-        data = self.request(
-            "PATCH",
-            f"/v1/seller/offers/{urllib.parse.quote(target, safe='')}",
-            json_body={"status": "active"},
-        )
-        return {
+        data, method = self._relist_offer(target)
+        result = {
             "ok": True,
             "action": "resume",
+            "method": method,
             "offer_id": target,
             "offer": _public_offer(data) if isinstance(data, dict) else {},
-            "note": (
+        }
+        if method == "check-again":
+            if isinstance(data, dict):
+                result["relisted"] = data.get("relisted")
+                result["health_reset"] = data.get("health_reset")
+            result["note"] = (
+                "This offer was retired for chronic failure "
+                "(delisted_reason=system:chronic_failure). Surplus does not relist it "
+                "with PATCH status=active; this call used POST /v1/seller/offers/{id}/check-again, "
+                "which runs one real probe of the stored Venice key. A 429 check_again_too_soon "
+                "means wait for next_check_at (one check per offer per hour). "
+                "An operator-delisted offer still returns 400 offer_delisted_by_operator. "
+                "A key rejected as invalid needs credential rotation, not resume."
+            )
+        else:
+            result["note"] = (
                 "Reactivating an offer re-checks the one-active-offer rule for "
                 "(Venice key, https://api.venice.ai/api/v1, model). "
                 "A duplicate returns 409 duplicate_offer_for_credential. "
-                "An operator-delisted offer returns 400 offer_delisted_by_operator."
-            ),
-        }
+                "An operator-delisted offer returns 400 offer_delisted_by_operator. "
+                "An offer Surplus retired for chronic failure is relisted with "
+                "POST /v1/seller/offers/{id}/check-again, not this PATCH."
+            )
+        return result
 
     def earnings(self, *, range_name: str = "7d") -> dict[str, Any]:
         if range_name not in EARNINGS_RANGES:

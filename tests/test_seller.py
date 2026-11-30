@@ -337,7 +337,11 @@ def test_pause_cancel_resume_and_duplicate(plugin):
 
     resumed = json.loads(module.tools.surplus_resume_offer({"offer_id": "offer_9"}))
     assert resumed["ok"] is True
-    assert seen[2][2] == {"status": "active"}
+    assert resumed["method"] == "patch"
+    assert seen[2][0] == "GET"
+    assert seen[2][2] is None
+    assert seen[3][0] == "PATCH"
+    assert seen[3][2] == {"status": "active"}
 
     def duplicate(call):
         return 409, {
@@ -354,6 +358,205 @@ def test_pause_cancel_resume_and_duplicate(plugin):
     assert missing["ok"] is False
     assert missing["status"] == 409
     assert "offer_existing" in missing["error"]
+
+
+
+def test_resume_chronic_failure_uses_check_again(plugin):
+    module, client_mod = plugin
+    seen = []
+
+    def responder(call):
+        seen.append((call["method"], call["url"], call["body"], "idempotency-key" in call["headers"]))
+        if call["method"] == "GET" and call["url"].endswith("/v1/seller/offers/offer_retired"):
+            return 200, {
+                "id": "offer_retired",
+                "status": "inactive",
+                "healthy": False,
+                "delisted_reason": "system:chronic_failure",
+                "model": "llama-3.3-70b",
+            }
+        if call["method"] == "POST" and call["url"].endswith("/v1/seller/offers/offer_retired/check-again"):
+            return 200, {
+                "offer_id": "offer_retired",
+                "relisted": True,
+                "health_reset": True,
+                "checked_at": 1795003200000,
+            }
+        raise AssertionError((call["method"], call["url"], call["body"]))
+
+    use_client(client_mod, responder, {"SURPLUS_SELLER_API_KEY": "si_seller_configuredkey"})
+    resumed = json.loads(module.tools.surplus_resume_offer({"offer_id": "offer_retired"}))
+    assert resumed["ok"] is True
+    assert resumed["method"] == "check-again"
+    assert resumed["relisted"] is True
+    assert resumed["health_reset"] is True
+    assert [row[0] for row in seen] == ["GET", "POST"]
+    assert seen[1][1].endswith("/v1/seller/offers/offer_retired/check-again")
+    assert seen[1][2] is None
+    assert seen[1][3] is False
+
+
+def test_resume_check_again_too_soon_is_surfaced(plugin):
+    module, client_mod = plugin
+
+    def responder(call):
+        if call["method"] == "GET":
+            return 200, {
+                "id": "offer_retired",
+                "status": "inactive",
+                "delisted_reason": "system:chronic_failure",
+            }
+        if call["method"] == "POST" and call["url"].endswith("/check-again"):
+            return 429, {
+                "error": {
+                    "code": "check_again_too_soon",
+                    "message": "Already checked this hour",
+                    "detail": {
+                        "offer_id": "offer_retired",
+                        "relisted": False,
+                        "health_reset": False,
+                        "blocked_by": "check_again_too_soon",
+                        "retryable": False,
+                        "next_check_at": 1795006800000,
+                    },
+                }
+            }
+        raise AssertionError((call["method"], call["url"]))
+
+    use_client(client_mod, responder, {"SURPLUS_SELLER_API_KEY": "si_seller_configuredkey"})
+    payload = json.loads(module.tools.surplus_resume_offer({"offer_id": "offer_retired"}))
+    assert payload["ok"] is False
+    assert payload["status"] == 429
+    assert payload["code"] == "check_again_too_soon"
+    assert payload["detail"]["next_check_at"] == 1795006800000
+
+
+def test_resume_credential_invalid_does_not_patch(plugin):
+    module, client_mod = plugin
+    seen = []
+
+    def responder(call):
+        seen.append(call["method"])
+        if call["method"] == "GET":
+            return 200, {
+                "id": "offer_dead_key",
+                "status": "inactive",
+                "delisted_reason": "credential_invalid",
+            }
+        raise AssertionError((call["method"], call["url"]))
+
+    use_client(client_mod, responder, {"SURPLUS_SELLER_API_KEY": "si_seller_configuredkey"})
+    payload = json.loads(module.tools.surplus_resume_offer({"offer_id": "offer_dead_key"}))
+    assert payload["ok"] is False
+    assert payload["code"] == "credential_rotation_required"
+    assert seen == ["GET"]
+
+
+def test_plan_resumes_chronic_failure_and_skips_other_delists():
+    module = load_plugin()
+    strategy = module.strategy
+    opening = {"discount_pct": 20, "cost_multiplier": 0.8}
+    capacity = {
+        "diem_remaining_usd": 80,
+        "recommendation": opening,
+        "suggested_cap_daily_usd": 100,
+    }
+    chronic = strategy.plan_sellthrough(
+        capacity=capacity,
+        offers=[
+            {
+                "id": "offer_retired",
+                "model": "llama-3.3-70b",
+                "status": "inactive",
+                "healthy": False,
+                "delisted_reason": "system:chronic_failure",
+                "cost_multiplier": 0.8,
+                "cap_daily_usd": 100,
+            }
+        ],
+        candidate_models=[],
+        hot_models=["llama-3.3-70b"],
+        max_new=0,
+        pause_unhealthy=True,
+        pause_cold=False,
+    )
+    assert len(chronic["actions"]) == 1
+    assert chronic["actions"][0]["action"] == "update"
+    assert chronic["actions"][0]["resume"] is True
+    assert chronic["actions"][0]["offer_id"] == "offer_retired"
+
+    skipped = strategy.plan_sellthrough(
+        capacity=capacity,
+        offers=[
+            {
+                "id": "offer_operator",
+                "model": "llama-3.3-70b",
+                "status": "inactive",
+                "healthy": False,
+                "delisted_reason": "operator:unsupported_host",
+                "cost_multiplier": 0.8,
+                "cap_daily_usd": 100,
+            }
+        ],
+        candidate_models=[],
+        hot_models=["llama-3.3-70b"],
+        max_new=0,
+        pause_unhealthy=True,
+        pause_cold=False,
+    )
+    assert skipped["actions"] == []
+
+    unhealthy_inactive = strategy.plan_sellthrough(
+        capacity=capacity,
+        offers=[
+            {
+                "id": "offer_sick",
+                "model": "llama-3.3-70b",
+                "status": "inactive",
+                "healthy": False,
+                "cost_multiplier": 0.8,
+                "cap_daily_usd": 100,
+            }
+        ],
+        candidate_models=[],
+        hot_models=["llama-3.3-70b"],
+        max_new=0,
+        pause_unhealthy=True,
+        pause_cold=False,
+    )
+    assert unhealthy_inactive["actions"] == []
+
+
+def test_update_offer_reprices_then_check_again_for_chronic_failure(plugin):
+    _module, client_mod = plugin
+    seen = []
+
+    def responder(call):
+        seen.append((call["method"], call["url"], call["body"]))
+        if call["method"] == "GET":
+            return 200, {
+                "id": "offer_retired",
+                "status": "inactive",
+                "delisted_reason": "system:chronic_failure",
+            }
+        if call["method"] == "PATCH":
+            assert "status" not in call["body"]
+            assert call["body"]["cost_multiplier"] == pytest.approx(0.4)
+            return 200, {"id": "offer_retired", "cost_multiplier": 0.4}
+        if call["method"] == "POST" and call["url"].endswith("/check-again"):
+            return 200, {"offer_id": "offer_retired", "relisted": True, "health_reset": True}
+        raise AssertionError((call["method"], call["url"]))
+
+    client, _http = use_client(
+        client_mod, responder, {"SURPLUS_SELLER_API_KEY": "si_seller_configuredkey"}
+    )
+    result = client.update_offer(
+        offer_id="offer_retired", cost_multiplier=0.4, discount_pct=60, status="active"
+    )
+    assert result["ok"] is True
+    assert result["method"] == "check-again"
+    assert result["relisted"] is True
+    assert [row[0] for row in seen] == ["GET", "PATCH", "POST"]
 
 
 def test_list_discover_earnings_and_probe(plugin):
