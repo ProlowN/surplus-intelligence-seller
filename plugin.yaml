@@ -1,5 +1,5 @@
 name: surplus-intelligence-seller
-version: 0.1.0
+version: 0.1.1
 manifest_version: 2
 description: Sell all of today's Venice DIEM-funded inference capacity on Surplus Intelligence before the epoch resets.
 author: ProlowN

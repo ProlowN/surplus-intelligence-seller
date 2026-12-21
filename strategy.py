@@ -378,8 +378,13 @@ def plan_sellthrough(
         if not offer_id:
             continue
         active = _is_active(offer)
+        delisted_reason = str(offer.get("delisted_reason") or "").strip()
+        # Operator delist and credential_invalid cannot be resumed by this plugin.
+        # system:chronic_failure can, via POST .../check-again (applied as a resume update).
+        if not active and delisted_reason and delisted_reason != "system:chronic_failure":
+            continue
         unhealthy = offer.get("healthy") is False
-        if not active and unhealthy:
+        if not active and unhealthy and delisted_reason != "system:chronic_failure":
             continue
         cold = (
             pause_cold

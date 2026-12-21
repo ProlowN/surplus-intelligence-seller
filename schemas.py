@@ -150,9 +150,13 @@ SURPLUS_RESUME_OFFER = {
     "name": "surplus_resume_offer",
     "description": (
         "Relist a paused or cancelled Venice offer by PATCHing status to active. "
+        "If Surplus retired the offer for chronic failure (delisted_reason="
+        "system:chronic_failure), this instead calls POST /v1/seller/offers/{id}/check-again, "
+        "which probes the stored Venice key; a status PATCH will not relist those offers. "
         "Fails with 409 if another active offer already uses this Venice key, "
         "https://api.venice.ai/api/v1, and model. Fails with 400 offer_delisted_by_operator "
-        "when Surplus has permanently delisted the offer."
+        "when Surplus has permanently delisted the offer, and with 409 "
+        "credential_rotation_required when the key was rejected as invalid."
     ),
     "parameters": {
         "type": "object",

@@ -88,7 +88,7 @@ Handlers return JSON strings and accept `**kwargs`.
 | `surplus_create_offer` | List one Venice model. Omitted price uses the utilization schedule. Omitted `cap_daily_usd` uses the DIEM epoch allocation when known. |
 | `surplus_update_offer` | Reprice or change the daily cap (`PATCH`). |
 | `surplus_pause_or_cancel_offer` | `pause` (`PATCH status=paused`) or `cancel` (`DELETE`, soft delete). |
-| `surplus_resume_offer` | `PATCH status=active`. Fails if the triple is taken or the offer was operator-delisted. |
+| `surplus_resume_offer` | Relist a paused or cancelled offer (`PATCH status=active`). Offers Surplus retired for chronic failure (`delisted_reason=system:chronic_failure`) are relisted with `POST /v1/seller/offers/{id}/check-again` instead. Fails if the triple is taken, the offer was operator-delisted, or the key was rejected as invalid. |
 | `surplus_seller_earnings` | Earnings for `today`, `7d`, `30d`, `90d`, `mtd`, or `lifetime`, plus the payout position. |
 | `surplus_discover_venice_models` | `POST /v1/seller/discover` against Venice. |
 | `surplus_test_venice_connection` | `POST /v1/seller/test-connection` (one model) or `test-health` (several). |
@@ -132,7 +132,7 @@ Seller money fields named `*_usdc` are integer **micro-USD** strings (`"5000000"
 
 Earnings accrue when a response completes. Payouts are batched to the payout wallet (read `threshold_usdc` on the payout payload; the operating default has been 5 USDC or 72 hours). A per-request status of `accrued` does not mean the USDC is unpaid. Confirm payment from payout history entries with `status: paid` and a Base `tx_hash`.
 
-API reference: [seller endpoints](https://www.surplusintelligence.ai/docs/api-reference/seller-endpoints) and the [llms.txt](https://www.surplusintelligence.ai/llms.txt) seller section. Seller quickstart: https://www.surplusintelligence.ai/docs/getting-started/seller-quickstart.
+API reference: [seller endpoints](https://www.surplusintelligence.ai/docs/api-reference/seller-endpoints) and the seller section of the [agent guide](https://www.surplusintelligence.ai/llms-full.txt) (`/llms.txt` is only the docs index). Seller quickstart: https://www.surplusintelligence.ai/docs/getting-started/seller-quickstart.
 
 ## Catalog submission
 
